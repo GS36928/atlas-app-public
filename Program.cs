@@ -9,12 +9,26 @@ using Atlas.Services;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.Google;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.Extensions.Options;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddSingleton<Db>();
 builder.Services.AddSingleton<TrialState>();
+builder.Services.AddDataProtection().SetApplicationName("Atlas");
+builder.Services.AddSingleton<IConfigureOptions<KeyManagementOptions>>(sp =>
+    new ConfigureOptions<KeyManagementOptions>(o =>
+    {
+        var db = sp.GetRequiredService<Db>();
+        if (db.Enabled)
+        {
+            o.XmlRepository = new PostgresXmlRepository(db);
+            Console.WriteLine("Data protection keys stored in Postgres.");
+        }
+    }));
 builder.Services.AddSingleton<CallbackStore>();
 builder.Services.AddHttpClient<LlmClient>(c => c.Timeout = TimeSpan.FromSeconds(40));
 builder.Services.AddHttpClient<DeepgramClient>(c => c.Timeout = TimeSpan.FromSeconds(40));
@@ -83,12 +97,23 @@ Visitor GetVisitor(HttpContext ctx)
 IResult Error(int status, string code, string message) =>
     Results.Json(new { error = code, message }, statusCode: status);
 
-object UsageInfo(Visitor v, TrialState t) => new
+object UsageInfo(Visitor v, TrialState t, string ip, ActiveCall? call = null)
 {
-    capSeconds = t.CapSeconds,
-    usedSeconds = Math.Round(v.SecondsUsed, 1),
-    remainingSeconds = Math.Round(Math.Max(0, t.CapSeconds - v.SecondsUsed), 1)
-};
+    var usedThisCall = call is null ? 0 : call.SecondsUsed;
+    var trialUsed = t.TrialUsed(v, ip);
+    return new
+    {
+        capSeconds = t.CapSeconds,
+        usedSeconds = Math.Round(usedThisCall, 1),
+        remainingSeconds = Math.Round(Math.Max(0, trialUsed && call is null ? 0 : t.CapSeconds - usedThisCall), 1),
+        callsPerUser = t.CallsPerUser,
+        callsUsed = t.CallsUsed(v, ip),
+        callsRemaining = Math.Max(0, t.CallsPerUser - t.CallsUsed(v, ip)),
+        trialUsed
+    };
+}
+
+string ClientIp(HttpContext ctx) => ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown";
 
 // ---------- status / me ----------
 
@@ -106,6 +131,7 @@ app.MapGet("/api/status", (LlmClient llm, DeepgramClient dg, TrialState t) => ne
 app.MapGet("/api/me", (HttpContext ctx, TrialState t) =>
 {
     var v = GetVisitor(ctx);
+    var ip = ClientIp(ctx);
     return new
     {
         signedUp = v.Email is not null,
@@ -113,8 +139,10 @@ app.MapGet("/api/me", (HttpContext ctx, TrialState t) =>
         name = v.Name,
         authProvider = v.AuthProvider,
         over18Confirmed = v.Over18Confirmed,
-        usage = UsageInfo(v, t),
+        usage = UsageInfo(v, t, ip),
         callsMade = v.CallsMade,
+        callsRemaining = Math.Max(0, t.CallsPerUser - t.CallsUsed(v, ip)),
+        trialUsed = t.TrialUsed(v, ip),
         upgraded = v.Upgraded,
         agent = v.Agent is null ? null : AgentView(v.Agent)
     };
@@ -314,33 +342,30 @@ app.MapPost("/api/call/start", async (HttpContext ctx, LlmClient llm, DeepgramCl
         return Error(503, "not_configured", "Calling isn't available right now. Please try again later.");
     if (v.Email is null || !v.Over18Confirmed)
         return Error(403, "signup_required", "Start your free trial first (email + 18+ confirmation).");
+    var clientIp = ClientIp(ctx);
+    var limitMsg = t.CheckCallLimit(v, clientIp, out var limitCode);
+    if (limitMsg is not null)
+        return Error(limitCode == "daily_limit" ? 429 : 402, string.IsNullOrEmpty(limitCode) ? "trial_used" : limitCode, limitMsg);
     if (v.Agent is null)
         return Error(409, "no_agent", "Draft an agent in the Builder first.");
     if (t.GlobalGuardHit)
         return Error(503, "paused", "Free trials are paused for now. Please check back later.");
-    if (v.SecondsUsed >= t.CapSeconds)
-        return Error(402, "trial_over", "Your free trial minutes are used up. Contact Sales.");
-
-    var clientIp = ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-    var dailyMsg = t.CheckDailyLimit(v.Id, clientIp);
-    if (dailyMsg is not null)
-        return Error(429, "daily_limit", dailyMsg);
 
     var call = t.TryStartCall(v);
     if (call is null)
         return Error(503, "busy", "All lines are busy right now. Please try again in a minute.");
 
-    t.RecordDailyCall(v.Id, clientIp);
+    t.RecordCall(v, clientIp);
     try
     {
         var greeting = v.Agent.Greeting;
         var audio = await dg.SpeakAsync(greeting, ct);
-        t.AddUsage(v, DeepgramClient.EstimateSpeechSeconds(greeting));
+        t.AddUsage(v, DeepgramClient.EstimateSpeechSeconds(greeting), call);
         call.History.Add(("assistant", greeting));
         return Results.Ok(new
         {
             callId = call.CallId, agentName = v.Agent.Name, greeting,
-            audio = Convert.ToBase64String(audio), audioMime = "audio/mpeg", usage = UsageInfo(v, t)
+            audio = Convert.ToBase64String(audio), audioMime = "audio/mpeg", usage = UsageInfo(v, t, clientIp, call)
         });
     }
     catch (ProviderException ex)
@@ -356,7 +381,7 @@ app.MapPost("/api/turn", async (HttpContext ctx, string callId, LlmClient llm, D
     var v = GetVisitor(ctx);
     var call = t.GetCall(callId, v.Id);
     if (call is null || v.Agent is null) return Error(410, "call_ended", "This call has ended. Start a new one.");
-    if (v.SecondsUsed >= t.CapSeconds) return Error(402, "trial_over", "Your free trial minutes are used up.");
+    if (call.SecondsUsed >= t.CapSeconds) return Error(402, "trial_over", "This call has reached the 3-minute limit.");
     if (t.GlobalGuardHit) return Error(503, "paused", "Free trials are paused for now.");
 
     // Read the audio with a hard size limit (~1.5 MB is far more than 30 s of speech).
@@ -375,9 +400,9 @@ app.MapPost("/api/turn", async (HttpContext ctx, string callId, LlmClient llm, D
     {
         // 1) speech -> text
         var (heard, seconds) = await dg.TranscribeAsync(ms.ToArray(), ctx.Request.ContentType ?? "audio/webm", ct);
-        t.AddUsage(v, Math.Min(seconds, 30));          // meter by Deepgram's own duration, not the browser's claim
+        t.AddUsage(v, Math.Min(seconds, 30), call);          // meter by Deepgram's own duration, not the browser's claim
         if (heard.Length == 0)
-            return Results.Ok(new { heard = "", reply = "", message = "Sorry, I didn't catch that. Try again.", usage = UsageInfo(v, t), trialOver = v.SecondsUsed >= t.CapSeconds });
+            return Results.Ok(new { heard = "", reply = "", message = "Sorry, I didn't catch that. Try again.", usage = UsageInfo(v, t, ClientIp(ctx), call), trialOver = call.SecondsUsed >= t.CapSeconds });
 
         // 2) text -> reply (agent instructions + guardrails + last few turns)
         var system = $"{v.Agent.Instructions}\n\nBusiness: {v.Agent.BusinessDescription}\n\n{Guardrails.AsPromptBlock()}";
@@ -393,12 +418,12 @@ app.MapPost("/api/turn", async (HttpContext ctx, string callId, LlmClient llm, D
 
         // 3) reply -> speech
         var audio = await dg.SpeakAsync(reply, ct);
-        t.AddUsage(v, DeepgramClient.EstimateSpeechSeconds(reply));
+        t.AddUsage(v, DeepgramClient.EstimateSpeechSeconds(reply), call);
 
         return Results.Ok(new
         {
             heard, reply, audio = Convert.ToBase64String(audio), audioMime = "audio/mpeg",
-            usage = UsageInfo(v, t), trialOver = v.SecondsUsed >= t.CapSeconds,
+            usage = UsageInfo(v, t, ClientIp(ctx), call), trialOver = call.SecondsUsed >= t.CapSeconds,
             callbackRequested
         });
     }
@@ -451,7 +476,7 @@ app.MapPost("/api/call/end", (HttpContext ctx, string callId, TrialState t) =>
 {
     var v = GetVisitor(ctx);
     t.EndCall(callId, v.Id);
-    return Results.Ok(new { ok = true, usage = UsageInfo(v, t) });
+    return Results.Ok(new { ok = true, usage = UsageInfo(v, t, ClientIp(ctx)) });
 });
 
 // ---------- contact sales (log only; nothing stored or emailed) ----------

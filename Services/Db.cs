@@ -1,3 +1,5 @@
+using System.Xml.Linq;
+using Microsoft.AspNetCore.DataProtection.Repositories;
 using Npgsql;
 
 namespace Atlas.Services;
@@ -58,7 +60,8 @@ CREATE TABLE IF NOT EXISTS atlas_visitors (id text PRIMARY KEY, email text, data
 CREATE TABLE IF NOT EXISTS atlas_meta (key text PRIMARY KEY, num double precision NOT NULL);
 CREATE TABLE IF NOT EXISTS atlas_daily (key text PRIMARY KEY, n integer NOT NULL);
 CREATE TABLE IF NOT EXISTS atlas_callbacks (id text PRIMARY KEY, visitor_id text NOT NULL, created_utc timestamptz NOT NULL, data jsonb NOT NULL);
-CREATE INDEX IF NOT EXISTS atlas_callbacks_visitor ON atlas_callbacks (visitor_id);");
+CREATE INDEX IF NOT EXISTS atlas_callbacks_visitor ON atlas_callbacks (visitor_id);
+CREATE TABLE IF NOT EXISTS atlas_dp_keys (id text PRIMARY KEY, xml text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());");
     }
 
     private void Exec(string sql)
@@ -115,26 +118,26 @@ CREATE INDEX IF NOT EXISTS atlas_callbacks_visitor ON atlas_callbacks (visitor_i
         catch (Exception ex) { Console.WriteLine($"DB save failed: {ex.GetType().Name}"); }
     }
 
-    public Dictionary<string, int> LoadDaily(string day)
+    public Dictionary<string, int> LoadCounts()
     {
         var d = new Dictionary<string, int>();
         if (_ds is null) return d;
         try
         {
-            using var cmd = _ds.CreateCommand("SELECT key, n FROM atlas_daily WHERE key LIKE $1");
-            cmd.Parameters.AddWithValue(day + "|%");
+            using var cmd = _ds.CreateCommand("SELECT key, n FROM atlas_daily");
             using var r = cmd.ExecuteReader();
             while (r.Read()) d[r.GetString(0)] = r.GetInt32(1);
         }
-        catch (Exception ex) { Console.WriteLine($"DB daily load failed: {ex.GetType().Name}"); }
+        catch (Exception ex) { Console.WriteLine($"DB counts load failed: {ex.GetType().Name}"); }
         return d;
     }
 
-    public void SaveDaily(string day, IEnumerable<KeyValuePair<string, int>> changed)
+    public void SaveCounts(IEnumerable<KeyValuePair<string, int>> changed)
     {
         if (_ds is null) return;
         try
         {
+            var today = DateTime.UtcNow.ToString("yyyyMMdd") + "|%";
             using var conn = _ds.OpenConnection();
             using var tx = conn.BeginTransaction();
             foreach (var kv in changed)
@@ -144,14 +147,45 @@ CREATE INDEX IF NOT EXISTS atlas_callbacks_visitor ON atlas_callbacks (visitor_i
                 cmd.Parameters.AddWithValue(kv.Value);
                 cmd.ExecuteNonQuery();
             }
-            using (var del = new NpgsqlCommand("DELETE FROM atlas_daily WHERE key NOT LIKE $1", conn, tx))
+            using (var del = new NpgsqlCommand("DELETE FROM atlas_daily WHERE key ~ '^[0-9]{8}\\|' AND key NOT LIKE $1", conn, tx))
             {
-                del.Parameters.AddWithValue(day + "|%");
+                del.Parameters.AddWithValue(today);
                 del.ExecuteNonQuery();
             }
             tx.Commit();
         }
-        catch (Exception ex) { Console.WriteLine($"DB daily save failed: {ex.GetType().Name}"); }
+        catch (Exception ex) { Console.WriteLine($"DB counts save failed: {ex.GetType().Name}"); }
+    }
+
+    public IReadOnlyCollection<XElement> LoadDpKeys()
+    {
+        var list = new List<XElement>();
+        if (_ds is null) return list;
+        try
+        {
+            using var cmd = _ds.CreateCommand("SELECT xml FROM atlas_dp_keys");
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                try { list.Add(XElement.Parse(r.GetString(0))); }
+                catch { }
+            }
+        }
+        catch (Exception ex) { Console.WriteLine($"DB dataprotection load failed: {ex.GetType().Name}"); }
+        return list;
+    }
+
+    public void StoreDpKey(string id, string xml)
+    {
+        if (_ds is null) return;
+        try
+        {
+            using var cmd = _ds.CreateCommand("INSERT INTO atlas_dp_keys (id, xml) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET xml = EXCLUDED.xml");
+            cmd.Parameters.AddWithValue(id);
+            cmd.Parameters.AddWithValue(xml);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Console.WriteLine($"DB dataprotection save failed: {ex.GetType().Name}"); }
     }
 
     public List<string>? LoadCallbacks()
@@ -182,4 +216,14 @@ CREATE INDEX IF NOT EXISTS atlas_callbacks_visitor ON atlas_callbacks (visitor_i
         }
         catch (Exception ex) { Console.WriteLine($"DB callback save failed: {ex.GetType().Name}"); }
     }
+}
+
+/// <summary>Stores ASP.NET Data Protection keys in Postgres when Db is enabled.</summary>
+public sealed class PostgresXmlRepository : IXmlRepository
+{
+    private readonly Db _db;
+    public PostgresXmlRepository(Db db) => _db = db;
+    public IReadOnlyCollection<XElement> GetAllElements() => _db.LoadDpKeys();
+    public void StoreElement(XElement element, string? friendlyName) =>
+        _db.StoreDpKey(friendlyName ?? Guid.NewGuid().ToString("N"), element.ToString(SaveOptions.DisableFormatting));
 }

@@ -37,6 +37,7 @@ public class ActiveCall
     public string CallId { get; init; } = Guid.NewGuid().ToString("N");
     public string VisitorId { get; init; } = "";
     public DateTime LastSeenUtc { get; set; } = DateTime.UtcNow;
+    public double SecondsUsed { get; set; }      // audio used in this call only
     public List<(string Role, string Text)> History { get; } = new();
 }
 
@@ -53,9 +54,10 @@ public class TrialState
     public double GlobalGuardSeconds { get; }
     public int MaxBuilds { get; }
     public TimeSpan Idle { get; }
-    public int DailyCallsPerUser { get; }     // per visitor cookie AND per client IP, per UTC day
-    public int DailyCallsGlobal { get; }      // all visitors together, per UTC day
-    private readonly Dictionary<string, int> _daily = new();   // "yyyyMMdd|v:<id>" / "|ip:<ip>" / "|all" -> calls today (in memory)
+    public int CallsPerUser { get; }          // lifetime test calls per visitor cookie
+    public int CallsPerIp { get; }            // lifetime test calls per client IP
+    public int DailyCallsGlobal { get; }      // all visitors together, per UTC day (safety cap)
+    private readonly Dictionary<string, int> _counts = new();  // "life|v:<id>" / "life|ip:<ip>" / "yyyyMMdd|all"
 
     private readonly string _dataFile;
     private readonly Db _db;
@@ -92,39 +94,66 @@ public class TrialState
         GlobalGuardSeconds = cfg.GetValue("Trial:GlobalMinutesGuard", 2500) * 60.0;
         MaxBuilds = cfg.GetValue("Trial:MaxBuildsPerVisitor", 10);
         Idle = TimeSpan.FromSeconds(cfg.GetValue("Trial:CallIdleSeconds", 90));
-        DailyCallsPerUser = cfg.GetValue("Trial:DailyCallsPerUser", 3);
+        CallsPerUser = cfg.GetValue("Trial:CallsPerUser", 3);
+        CallsPerIp = cfg.GetValue("Trial:CallsPerIp", 3);
         DailyCallsGlobal = cfg.GetValue("Trial:DailyCallsGlobal", 300);
     }
 
     private static string Today => DateTime.UtcNow.ToString("yyyyMMdd");
+    private static string LifeVisitor(string id) => $"life|v:{id}";
+    private static string LifeIp(string ip) => $"life|ip:{ip}";
+    private static string DayAll() => $"{Today}|all";
 
-    /// <summary>Returns a user-facing message if this visitor/IP (or the whole site) hit today's call limit; otherwise null.</summary>
-    public string? CheckDailyLimit(string visitorId, string ip)
+    public int CallsUsed(Visitor v, string ip)
     {
         lock (_lock)
         {
-            var d = Today;
-            _daily.TryGetValue($"{d}|v:{visitorId}", out var byVisitor);
-            _daily.TryGetValue($"{d}|ip:{ip}", out var byIp);
-            _daily.TryGetValue($"{d}|all", out var all);
-            if (byVisitor >= DailyCallsPerUser || byIp >= DailyCallsPerUser)
-                return $"You've reached today's limit of {DailyCallsPerUser} test calls. Please try again tomorrow, or contact sales.";
+            var byVisitor = Math.Max(v.CallsMade, _counts.GetValueOrDefault(LifeVisitor(v.Id)));
+            var byIp = _counts.GetValueOrDefault(LifeIp(ip));
+            return Math.Max(byVisitor, byIp);
+        }
+    }
+
+    public bool TrialUsed(Visitor v, string ip) => CallsUsed(v, ip) >= CallsPerUser;
+
+    /// <summary>Returns a user-facing message if this visitor/IP is out of free calls, or the site hit today's global cap; otherwise null.</summary>
+    public string? CheckCallLimit(Visitor v, string ip, out string code)
+    {
+        lock (_lock)
+        {
+            if (TrialUsedUnlocked(v, ip))
+            {
+                code = "trial_used";
+                return $"You've used your {CallsPerUser} free calls - buy a plan to keep going";
+            }
+            _counts.TryGetValue(DayAll(), out var all);
             if (all >= DailyCallsGlobal)
+            {
+                code = "daily_limit";
                 return "Test calls are at capacity for today. Please try again tomorrow.";
+            }
+            code = "";
             return null;
         }
     }
 
-    public void RecordDailyCall(string visitorId, string ip)
+    private bool TrialUsedUnlocked(Visitor v, string ip)
+    {
+        var byVisitor = Math.Max(v.CallsMade, _counts.GetValueOrDefault(LifeVisitor(v.Id)));
+        var byIp = _counts.GetValueOrDefault(LifeIp(ip));
+        return byVisitor >= CallsPerUser || byIp >= CallsPerIp;
+    }
+
+    public void RecordCall(Visitor v, string ip)
     {
         lock (_lock)
         {
-            var d = Today;
-            foreach (var k in _daily.Keys.Where(k => !k.StartsWith(d)).ToList()) _daily.Remove(k);   // drop old days
-            var keys = new[] { $"{d}|v:{visitorId}", $"{d}|ip:{ip}", $"{d}|all" };
+            foreach (var k in _counts.Keys.Where(k => k.Length > 8 && k[8] == '|' && k[0] >= '0' && k[0] <= '9' && !k.StartsWith(Today)).ToList())
+                _counts.Remove(k);
+            var keys = new[] { LifeVisitor(v.Id), LifeIp(ip), DayAll() };
             foreach (var key in keys)
-                _daily[key] = _daily.GetValueOrDefault(key) + 1;
-            if (_db.Enabled) _db.SaveDaily(d, keys.Select(k => new KeyValuePair<string, int>(k, _daily[k])));
+                _counts[key] = _counts.GetValueOrDefault(key) + 1;
+            if (_db.Enabled) _db.SaveCounts(keys.Select(k => new KeyValuePair<string, int>(k, _counts[k])));
         }
     }
 
@@ -143,7 +172,7 @@ public class TrialState
                     var rec = JsonSerializer.Deserialize<VisitorRecord>(j);
                     if (rec is not null) { snap.Visitors.Add(rec); _lastSaved[rec.Id] = j; }
                 }
-                foreach (var kv in _db.LoadDaily(Today)) _daily[kv.Key] = kv.Value;
+                foreach (var kv in _db.LoadCounts()) _counts[kv.Key] = kv.Value;
             }
             else
             {
@@ -207,9 +236,14 @@ public class TrialState
     public double GlobalSeconds { get { lock (_lock) return _globalSeconds; } }
     public bool GlobalGuardHit => GlobalSeconds >= GlobalGuardSeconds;
 
-    public void AddUsage(Visitor v, double seconds)
+    public void AddUsage(Visitor v, double seconds, ActiveCall? call = null)
     {
-        lock (_lock) { v.SecondsUsed += seconds; _globalSeconds += seconds; }
+        lock (_lock)
+        {
+            v.SecondsUsed += seconds;
+            _globalSeconds += seconds;
+            if (call is not null) call.SecondsUsed += seconds;
+        }
         Save();
     }
 
