@@ -530,3 +530,14 @@ footer a:hover { text-decoration: underline; }
   font-weight: 600;
   font-size: 0.95rem;
 }
+
+.call-buy {
+  margin: 0 0 16px;
+  padding: 22px 22px 18px;
+  border: 1px solid #c9d6f8;
+  border-radius: 16px;
+  background: linear-gradient(#fff, #f5f8ff);
+}
+.call-buy h2 { margin: 0 0 8px; }
+.call-buy p { color: var(--muted); margin: 0 0 14px; }
+.call-buy .btn { margin-top: 4px; }

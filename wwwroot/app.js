@@ -226,25 +226,40 @@ function line(who, text) {
   d.append(b, document.createTextNode(text));
   $('transcript').append(d); $('transcript').scrollTop = 1e6;
 }
-function setUsage(u) { leftSeconds = u.remainingSeconds; $('call-left').textContent = fmt(leftSeconds); }
+function setUsage(u) {
+  leftSeconds = u.remainingSeconds;
+  if ($('call-left')) $('call-left').textContent = fmt(leftSeconds);
+  const n = $('call-left-count');
+  if (n && u.callsRemaining != null) n.textContent = u.callsRemaining;
+}
+function showBuyPlan(show) {
+  const buy = $('call-buy'), controls = $('call-controls');
+  if (buy) buy.hidden = !show;
+  if (controls) controls.hidden = !!show;
+}
 function setCallUi(inCall) {
   $('start-call').disabled = inCall; $('talk').disabled = !inCall; $('end-call').disabled = !inCall;
   muted = false; $('talk').textContent = 'Mute';
 }
 async function loadCallGate() {
-  const gate = $('call-gate'); gate.hidden = true;
+  const gate = $('call-gate'); if (gate) gate.hidden = true;
   try {
     const [st, me] = await Promise.all([api('/api/status'), api('/api/me')]);
     setUsage(me.usage);
+    if (me.trialUsed || (me.usage && me.usage.trialUsed) || (me.callsRemaining != null && me.callsRemaining <= 0)) {
+      showBuyPlan(true);
+      $('start-call').disabled = true;
+      return;
+    }
+    showBuyPlan(false);
     let msg = null;
     if (!st.callsAvailable) msg = 'Calling isn\'t available right now. Please try again later.';
     else if (st.trialsPaused) msg = 'Free trials are paused for now.';
     else if (!me.signedUp || !me.over18Confirmed) msg = 'Start your free trial first (Get started on the home page).';
     else if (!me.agent) msg = 'Draft an agent in the Builder first.';
-    else if (me.usage.remainingSeconds <= 0) msg = 'Your trial minutes are used up. Contact Sales.';
     if (msg) { gate.textContent = msg; gate.hidden = false; }
     $('start-call').disabled = !!msg || !!callId;
-  } catch (err) { $('call-gate').textContent = err.message; $('call-gate').hidden = false; }
+  } catch (err) { if (gate) { gate.textContent = err.message; gate.hidden = false; } }
 }
 
 function playBase64(b64, mime) {
@@ -272,8 +287,9 @@ $('start-call').addEventListener('click', async () => {
     busy = false;
     if (callId) say($('call-status'), 'Listening... just talk.', 'ok');
   } catch (err) {
-    say($('call-status'), err.message, 'bad'); stopStream(); setCallUi(false); callId = null; busy = false;
-    $('start-call').disabled = false;
+    stopStream(); setCallUi(false); callId = null; busy = false;
+    if (err.code === 'trial_used') { showBuyPlan(true); }
+    else { say($('call-status'), err.message, 'bad'); $('start-call').disabled = false; }
   }
 });
 
@@ -336,7 +352,7 @@ async function sendTurn() {
       say($('call-status'), 'Listening... just talk.', 'ok');
     }
     if (r.callbackRequested) showCallbackCard();
-    if (r.trialOver) { await endCall('Trial time is up. Thanks for trying Atlas!'); return; }
+    if (r.trialOver) { await endCall('This call reached the 3-minute limit.'); return; }
   } catch (err) {
     say($('call-status'), err.message, 'bad');
     if (err.status === 410 || err.status === 402 || err.status === 503 && err.code !== 'provider') { await endCall(err.message, true); return; }
@@ -367,17 +383,20 @@ window.addEventListener('beforeunload', () => { if (callId) navigator.sendBeacon
 async function loadDashboard() {
   try {
     const me = await api('/api/me');
-    const cap = me.usage.capSeconds || 180;
-    const used = me.usage.usedSeconds || 0;
-    $('d-used').textContent = fmt(me.usage.usedSeconds);
-    $('d-left').textContent = fmt(me.usage.remainingSeconds);
-    $('d-calls').textContent = me.callsMade;
-    $('d-plan').textContent = me.upgraded ? 'Business' : 'Free trial';
+    const perUser = (me.usage && me.usage.callsPerUser) || 3;
+    const usedCalls = (me.usage && me.usage.callsUsed != null) ? me.usage.callsUsed : (me.callsMade || 0);
+    const leftCalls = me.callsRemaining != null ? me.callsRemaining : Math.max(0, perUser - usedCalls);
+    $('d-used').textContent = usedCalls;
+    $('d-left').textContent = leftCalls;
+    $('d-calls').textContent = '3:00';
+    $('d-plan').textContent = me.upgraded ? 'Business' : (me.trialUsed || leftCalls <= 0 ? 'Trial used' : 'Free trial');
     $('d-agent').textContent = me.agent ? me.agent.name : 'none yet';
     const bar = $('d-usage-bar');
-    if (bar) bar.style.width = Math.min(100, cap ? (used / cap) * 100 : 0) + '%';
+    if (bar) bar.style.width = Math.min(100, perUser ? (usedCalls / perUser) * 100 : 0) + '%';
     const label = $('d-usage-label');
-    if (label) label.textContent = `${fmt(me.usage.remainingSeconds)} left of ${fmt(cap)} in this free trial.`;
+    if (label) label.textContent = leftCalls <= 0
+      ? "You've used your 3 free calls - buy a plan to keep going."
+      : `${leftCalls} of ${perUser} free test calls left, up to 3 minutes each.`;
     const signed = $('d-signed-in');
     if (signed) {
       signed.hidden = !me.signedUp;
