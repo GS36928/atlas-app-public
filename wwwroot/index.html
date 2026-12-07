@@ -82,7 +82,7 @@
           <div class="step-two">
             <div id="signup" class="panel">
               <h2 class="step-h">Free trial</h2>
-              <p class="lede">3 free test calls, up to 3 minutes each. Then buy a plan. No payment required to start.</p>
+              <p class="lede">3 free minutes of test calls — use them in one call or several. Then buy a plan. No payment required to start.</p>
               <p id="signup-status" class="msg ok" hidden></p>
               <form id="signup-form">
                 <label>Email <input id="email" type="email" required placeholder="you@business.com"></label>
@@ -106,13 +106,13 @@
               <h2 class="step-h">Begin a call</h2>
               <p class="lede">One click starts the call. Talk naturally; it sends when you pause.</p>
               <div id="call-buy" class="call-buy" hidden>
-                <h2 class="step-h">You've used your 3 free calls - buy a plan to keep going</h2>
-                <p>Each free test call can last up to 3 minutes. A Business plan keeps Atlas on your line.</p>
+                <h2 class="step-h">You've used your 3 free minutes - buy a plan to keep going</h2>
+                <p>You can use your free time in one call or split it across several. A Business plan keeps Atlas on your line.</p>
                 <p><a class="btn" href="/contact-sales">Buy a plan</a></p>
               </div>
               <div id="call-controls">
               <p id="call-gate" class="warn" hidden></p>
-              <p>Time left this call: <b id="call-left">-</b> · Calls left: <b id="call-left-count">-</b></p>
+              <p id="call-time-line"><b id="call-left">-</b> left of your free 3 minutes</p>
               <div class="row">
                 <button class="btn" id="start-call">Start call</button>
                 <button class="btn secondary" id="talk" disabled>Mute</button>
@@ -162,7 +162,7 @@
           <div class="card">
             <b>Free trial</b>
             <p class="price">$0</p>
-            <p>3 free test calls, up to 3 minutes each. Then buy a plan. Needs an email and 18+ confirmation.</p>
+            <p>3 free minutes of test calls — use them in one call or several — then buy a plan. Needs an email and 18+ confirmation.</p>
             <a class="btn" href="/builder">Get started</a>
           </div>
           <div class="card featured">
@@ -178,7 +178,7 @@
         <div class="cta-band">
           <div>
             <h2>Ready to put Atlas on your business line?</h2>
-            <p>Start with 3 free test calls, or talk with us about a Business plan.</p>
+            <p>Start with 3 free minutes of test calls, or talk with us about a Business plan.</p>
           </div>
           <div class="hero-actions">
             <a class="btn" href="/builder">Get started</a>
@@ -201,15 +201,15 @@
         <a class="btn" href="/contact-sales">Contact Sales</a>
       </div>
       <div class="cards stats">
-        <div class="card"><b>Calls used</b><p class="big" id="d-used">-</p></div>
-        <div class="card"><b>Calls left</b><p class="big" id="d-left">-</p></div>
-        <div class="card"><b>Time per call</b><p class="big" id="d-calls">3:00</p></div>
+        <div class="card"><b>Minutes used</b><p class="big" id="d-used">-</p></div>
+        <div class="card"><b>Minutes left</b><p class="big" id="d-left">-</p></div>
+        <div class="card"><b>Free trial</b><p class="big" id="d-calls">3:00</p></div>
         <div class="card"><b>Plan</b><p class="big" id="d-plan">Free trial</p></div>
       </div>
       <div class="panel">
-        <b>Free calls remaining</b>
+        <b>Free minutes remaining</b>
         <div class="usage-track" aria-hidden="true"><div id="d-usage-bar" class="usage-fill"></div></div>
-        <p id="d-usage-label" class="small">3 free test calls, up to 3 minutes each. Then buy a plan.</p>
+        <p id="d-usage-label" class="small">3 free minutes of test calls — use them in one call or several — then buy a plan.</p>
       </div>
       <div class="dash-grid">
         <div class="panel">

@@ -4,15 +4,65 @@
 const $ = id => document.getElementById(id);
 const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 
+const FRIENDLY = 'Something went wrong on our side - please try again';
+const OFFLINE = "You're offline - check your connection and try again.";
+const SAFE_ERRORS = new Set([
+  'trial_used', 'trial_over', 'signup_required', 'no_agent', 'daily_limit', 'busy', 'paused',
+  'under_18', 'bad_email', 'too_short', 'bad_name', 'build_limit', 'empty', 'too_big',
+  'turn_in_progress', 'call_ended', 'not_configured', 'not_found', 'server_error'
+]);
+function safeMessage(data, fallback) {
+  if (data && SAFE_ERRORS.has(data.error) && data.message) return data.message;
+  return fallback || FRIENDLY;
+}
+function errText(err) {
+  if (!navigator.onLine || (err && err.code === 'offline')) return OFFLINE;
+  if (err && SAFE_ERRORS.has(err.code) && err.message) return err.message;
+  return FRIENDLY;
+}
+
 async function api(path, options = {}) {
-  const res = await fetch(path, { credentials: 'same-origin', ...options });
-  let data = null;
-  try { data = await res.json(); } catch { /* not json */ }
-  if (!res.ok) throw Object.assign(new Error(data?.message || `Request failed (${res.status})`), { code: data?.error, status: res.status });
-  return data;
+  const opts = { credentials: 'same-origin', ...options };
+  const method = (opts.method || 'GET').toUpperCase();
+  const timeoutMs = opts.timeoutMs || 25000;
+  delete opts.timeoutMs;
+  const attempts = method === 'GET' ? 3 : 1;
+  let last = null;
+  for (let i = 0; i < attempts; i++) {
+    if (!navigator.onLine) throw Object.assign(new Error(OFFLINE), { code: 'offline' });
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(path, { ...opts, signal: ctrl.signal });
+      clearTimeout(t);
+      let data = null;
+      try { data = await res.json(); } catch { /* not json */ }
+      if (!res.ok) {
+        const retryable = res.status === 429 || res.status >= 500;
+        if (method === 'GET' && retryable && i < attempts - 1) {
+          await new Promise(r => setTimeout(r, 400 * (i + 1)));
+          continue;
+        }
+        throw Object.assign(new Error(safeMessage(data, FRIENDLY)), { code: data?.error, status: res.status });
+      }
+      return data;
+    } catch (err) {
+      clearTimeout(t);
+      if (err && err.status) throw err;
+      if (err && err.code === 'offline') throw err;
+      const offline = !navigator.onLine;
+      last = Object.assign(new Error(offline ? OFFLINE : FRIENDLY), { code: offline ? 'offline' : (err && err.name === 'AbortError' ? 'timeout' : 'network') });
+      if (method === 'GET' && i < attempts - 1) {
+        await new Promise(r => setTimeout(r, 400 * (i + 1)));
+        continue;
+      }
+      throw last;
+    }
+  }
+  throw last || Object.assign(new Error(FRIENDLY), { code: 'network' });
 }
 const postJson = (path, body) => api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-function say(el, text, cls = '') { el.textContent = text; el.className = 'msg ' + cls; }
+function say(el, text, cls = '') { if (!el) return; el.textContent = text; el.className = 'msg ' + cls; }
 
 // ---------- History API router (old #hashes redirect to these paths) ----------
 // Builder, signup, and the call panel live on the home page so a first visit can finish in two steps.
@@ -153,7 +203,7 @@ $('signup-form').addEventListener('submit', async e => {
     await refreshSignupState();
     loadCallGate();
     setTimeout(() => go(afterGoogle ? '/dashboard' : '/call'), 400);
-  } catch (err) { say($('signup-msg'), err.message, 'bad'); }
+  } catch (err) { say($('signup-msg'), errText(err), 'bad'); }
 });
 
 // ---------- builder ----------
@@ -188,7 +238,7 @@ async function generateDescription() {
     say($('build-msg'), 'Description ready. Review it, then click Draft my agent.', 'ok');
     return true;
   } catch (err) {
-    say($('build-msg'), err.message, 'bad');
+    say($('build-msg'), errText(err), 'bad');
     return false;
   } finally {
     $('describe-btn').disabled = false;
@@ -209,7 +259,7 @@ $('build-btn').addEventListener('click', async () => {
     say($('build-msg'), 'Draft ready.', 'ok');
     loadCallGate();
     $('agent-out').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  } catch (err) { say($('build-msg'), err.message, 'bad'); }
+  } catch (err) { say($('build-msg'), errText(err), 'bad'); $('build-btn').disabled = false; if ($('describe-btn')) $('describe-btn').disabled = false; }
   $('build-btn').disabled = false;
 });
 
@@ -227,10 +277,9 @@ function line(who, text) {
   $('transcript').append(d); $('transcript').scrollTop = 1e6;
 }
 function setUsage(u) {
+  if (!u) return;
   leftSeconds = u.remainingSeconds;
   if ($('call-left')) $('call-left').textContent = fmt(leftSeconds);
-  const n = $('call-left-count');
-  if (n && u.callsRemaining != null) n.textContent = u.callsRemaining;
 }
 function showBuyPlan(show) {
   const buy = $('call-buy'), controls = $('call-controls');
@@ -246,9 +295,9 @@ async function loadCallGate() {
   try {
     const [st, me] = await Promise.all([api('/api/status'), api('/api/me')]);
     setUsage(me.usage);
-    if (me.trialUsed || (me.usage && me.usage.trialUsed) || (me.callsRemaining != null && me.callsRemaining <= 0)) {
+    if (me.trialUsed || (me.usage && (me.usage.trialUsed || me.usage.remainingSeconds <= 0))) {
       showBuyPlan(true);
-      $('start-call').disabled = true;
+      if ($('start-call')) $('start-call').disabled = true;
       return;
     }
     showBuyPlan(false);
@@ -259,7 +308,7 @@ async function loadCallGate() {
     else if (!me.agent) msg = 'Draft an agent in the Builder first.';
     if (msg) { gate.textContent = msg; gate.hidden = false; }
     $('start-call').disabled = !!msg || !!callId;
-  } catch (err) { if (gate) { gate.textContent = err.message; gate.hidden = false; } }
+  } catch (err) { if (gate) { gate.textContent = errText(err); gate.hidden = false; } if ($('start-call')) $('start-call').disabled = false; }
 }
 
 function playBase64(b64, mime) {
@@ -285,11 +334,16 @@ $('start-call').addEventListener('click', async () => {
     busy = true;
     await playBase64(r.audio, r.audioMime);
     busy = false;
+    if (r.trialOver || (r.usage && r.usage.trialUsed)) {
+      showBuyPlan(true);
+      await endCall("You've used your 3 free minutes - buy a plan to keep going", true);
+      return;
+    }
     if (callId) say($('call-status'), 'Listening... just talk.', 'ok');
   } catch (err) {
     stopStream(); setCallUi(false); callId = null; busy = false;
-    if (err.code === 'trial_used') { showBuyPlan(true); }
-    else { say($('call-status'), err.message, 'bad'); $('start-call').disabled = false; }
+    if (err.code === 'trial_used' || err.code === 'trial_over') { showBuyPlan(true); }
+    else { say($('call-status'), errText(err), 'bad'); if ($('start-call')) $('start-call').disabled = false; }
   }
 });
 
@@ -352,10 +406,12 @@ async function sendTurn() {
       say($('call-status'), 'Listening... just talk.', 'ok');
     }
     if (r.callbackRequested) showCallbackCard();
-    if (r.trialOver) { await endCall('This call reached the 3-minute limit.'); return; }
+    if (r.trialOver) { await endCall("You've used your 3 free minutes - buy a plan to keep going"); if (r.usage && r.usage.trialUsed) showBuyPlan(true); return; }
   } catch (err) {
-    say($('call-status'), err.message, 'bad');
-    if (err.status === 410 || err.status === 402 || err.status === 503 && err.code !== 'provider') { await endCall(err.message, true); return; }
+    say($('call-status'), errText(err), 'bad');
+    if (err.code === 'trial_used' || err.code === 'trial_over') { showBuyPlan(true); await endCall(errText(err), true); return; }
+    if (err.status === 410 || err.status === 402 || (err.status === 503 && err.code !== 'provider')) { await endCall(errText(err), true); return; }
+    busy = false; if ($('start-call')) $('start-call').disabled = false;
   }
   busy = false;
 }
@@ -383,20 +439,21 @@ window.addEventListener('beforeunload', () => { if (callId) navigator.sendBeacon
 async function loadDashboard() {
   try {
     const me = await api('/api/me');
-    const perUser = (me.usage && me.usage.callsPerUser) || 3;
-    const usedCalls = (me.usage && me.usage.callsUsed != null) ? me.usage.callsUsed : (me.callsMade || 0);
-    const leftCalls = me.callsRemaining != null ? me.callsRemaining : Math.max(0, perUser - usedCalls);
-    $('d-used').textContent = usedCalls;
-    $('d-left').textContent = leftCalls;
+    const cap = (me.usage && me.usage.capSeconds) || 180;
+    const left = me.usage ? me.usage.remainingSeconds : cap;
+    const used = me.usage ? me.usage.usedSeconds : 0;
+    const over = me.trialUsed || (me.usage && me.usage.trialUsed) || left <= 0;
+    $('d-used').textContent = fmt(used);
+    $('d-left').textContent = fmt(left);
     $('d-calls').textContent = '3:00';
-    $('d-plan').textContent = me.upgraded ? 'Business' : (me.trialUsed || leftCalls <= 0 ? 'Trial used' : 'Free trial');
+    $('d-plan').textContent = me.upgraded ? 'Business' : (over ? 'Trial used' : 'Free trial');
     $('d-agent').textContent = me.agent ? me.agent.name : 'none yet';
     const bar = $('d-usage-bar');
-    if (bar) bar.style.width = Math.min(100, perUser ? (usedCalls / perUser) * 100 : 0) + '%';
+    if (bar) bar.style.width = Math.min(100, cap ? (used / cap) * 100 : 0) + '%';
     const label = $('d-usage-label');
-    if (label) label.textContent = leftCalls <= 0
-      ? "You've used your 3 free calls - buy a plan to keep going."
-      : `${leftCalls} of ${perUser} free test calls left, up to 3 minutes each.`;
+    if (label) label.textContent = over
+      ? "You've used your 3 free minutes - buy a plan to keep going."
+      : `${fmt(left)} left of your free 3 minutes. Use them in one call or several.`;
     const signed = $('d-signed-in');
     if (signed) {
       signed.hidden = !me.signedUp;
@@ -449,7 +506,7 @@ $('callback-form').addEventListener('submit', async e => {
     });
     $('callback-form').hidden = true;
     $('cb-thanks').hidden = false;
-  } catch (err) { say($('cb-msg'), err.message, 'bad'); }
+  } catch (err) { say($('cb-msg'), errText(err), 'bad'); }
   $('cb-submit').disabled = false;
 });
 
@@ -467,7 +524,7 @@ $('contact-form').addEventListener('submit', async e => {
     });
     $('contact-form').hidden = true;
     $('contact-thanks').hidden = false;
-  } catch (err) { say($('upgrade-msg'), err.message, 'bad'); }
+  } catch (err) { say($('upgrade-msg'), errText(err), 'bad'); }
   $('upgrade-btn').disabled = false;
 });
 
