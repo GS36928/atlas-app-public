@@ -1,0 +1,18 @@
+# Ping the Render app so the free-tier service is less likely to sleep.
+# Scheduled runs only execute on the public repo (avoids using private-repo Actions minutes).
+# GitHub can skip or delay cron jobs; this is not a guaranteed keep-alive.
+name: Keep Render awake
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    if: github.repository == 'GS36928/atlas-app-public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping /api/status
+        run: curl -fsS --max-time 60 --retry 3 --retry-delay 8 --retry-all-errors https://atlas-app-pyy1.onrender.com/api/status
