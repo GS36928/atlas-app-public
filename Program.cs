@@ -592,7 +592,37 @@ app.MapPost("/api/signout", async (HttpContext ctx) =>
     return Results.Ok(new { ok = true });
 });
 
-app.MapFallbackToFile("index.html");
+var spaRoutes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+{
+    "/", "/builder", "/call", "/dashboard", "/contact-sales", "/privacy"
+};
+app.MapFallback(async ctx =>
+{
+    var path = ctx.Request.Path.Value ?? "/";
+    if (path.Length > 1 && path.EndsWith('/')) path = path.TrimEnd('/');
+
+    if (ctx.Request.Path.StartsWithSegments("/api"))
+    {
+        ctx.Response.StatusCode = 404;
+        ctx.Response.ContentType = "application/problem+json";
+        await ctx.Response.WriteAsJsonAsync(new { error = "not_found", message = "We couldn't find that." });
+        return;
+    }
+
+    var webRoot = app.Environment.WebRootPath;
+    if (spaRoutes.Contains(path))
+    {
+        ctx.Response.ContentType = "text/html; charset=utf-8";
+        await ctx.Response.SendFileAsync(Path.Combine(webRoot, "index.html"));
+        return;
+    }
+
+    ctx.Response.StatusCode = 404;
+    ctx.Response.ContentType = "text/html; charset=utf-8";
+    var notFound = Path.Combine(webRoot, "404.html");
+    if (File.Exists(notFound)) await ctx.Response.SendFileAsync(notFound);
+    else await ctx.Response.WriteAsync("<!doctype html><h1>We couldn't find that page.</h1>");
+});
 app.Run();
 
 record SignupRequest(string? Email, bool Over18);
