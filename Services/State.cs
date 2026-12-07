@@ -58,6 +58,8 @@ public class TrialState
     private readonly Dictionary<string, int> _daily = new();   // "yyyyMMdd|v:<id>" / "|ip:<ip>" / "|all" -> calls today (in memory)
 
     private readonly string _dataFile;
+    private readonly Db _db;
+    private readonly Dictionary<string, string> _lastSaved = new();   // visitor id -> last JSON written to Postgres
     private readonly object _saveLock = new();
 
     /// <summary>What goes on disk (visitors incl. their agent, plus the global minutes used).</summary>
@@ -80,8 +82,9 @@ public class TrialState
         public bool Upgraded { get; set; }
     }
 
-    public TrialState(IConfiguration cfg, IHostEnvironment env)
+    public TrialState(IConfiguration cfg, IHostEnvironment env, Db db)
     {
+        _db = db;
         _dataFile = Path.Combine(env.ContentRootPath, cfg.GetValue("Storage:DataFile", "App_Data/atlas-data.json")!);
         Load();
         CapSeconds = Math.Min(cfg.GetValue("Trial:CapSecondsPerVisitor", 180), 180); // free tier hard cap: 3 minutes
@@ -118,8 +121,10 @@ public class TrialState
         {
             var d = Today;
             foreach (var k in _daily.Keys.Where(k => !k.StartsWith(d)).ToList()) _daily.Remove(k);   // drop old days
-            foreach (var key in new[] { $"{d}|v:{visitorId}", $"{d}|ip:{ip}", $"{d}|all" })
+            var keys = new[] { $"{d}|v:{visitorId}", $"{d}|ip:{ip}", $"{d}|all" };
+            foreach (var key in keys)
                 _daily[key] = _daily.GetValueOrDefault(key) + 1;
+            if (_db.Enabled) _db.SaveDaily(d, keys.Select(k => new KeyValuePair<string, int>(k, _daily[k])));
         }
     }
 
@@ -127,8 +132,24 @@ public class TrialState
     {
         try
         {
-            if (!File.Exists(_dataFile)) return;
-            var snap = JsonSerializer.Deserialize<Snapshot>(File.ReadAllText(_dataFile));
+            Snapshot? snap;
+            if (_db.Enabled)
+            {
+                var loaded = _db.LoadState();
+                if (loaded is null) return;
+                snap = new Snapshot { GlobalSeconds = loaded.Value.Global };
+                foreach (var j in loaded.Value.Visitors)
+                {
+                    var rec = JsonSerializer.Deserialize<VisitorRecord>(j);
+                    if (rec is not null) { snap.Visitors.Add(rec); _lastSaved[rec.Id] = j; }
+                }
+                foreach (var kv in _db.LoadDaily(Today)) _daily[kv.Key] = kv.Value;
+            }
+            else
+            {
+                if (!File.Exists(_dataFile)) return;
+                snap = JsonSerializer.Deserialize<Snapshot>(File.ReadAllText(_dataFile));
+            }
             if (snap is null) return;
             _globalSeconds = snap.GlobalSeconds;
             foreach (var r in snap.Visitors)
@@ -137,7 +158,7 @@ public class TrialState
                     Id = r.Id, Email = r.Email, Name = r.Name, AuthProvider = r.AuthProvider, Over18Confirmed = r.Over18Confirmed, SecondsUsed = r.SecondsUsed,
                     CallsMade = r.CallsMade, BuildsMade = r.BuildsMade, Agent = r.Agent, Upgraded = r.Upgraded
                 };
-            Console.WriteLine($"Loaded {_visitors.Count} visitor(s) from {_dataFile}");
+            Console.WriteLine($"Loaded {_visitors.Count} visitor(s) from {(_db.Enabled ? "Postgres" : _dataFile)}");
         }
         catch (Exception ex) { Console.WriteLine($"Could not load {_dataFile}: {ex.Message}"); }
     }
@@ -158,6 +179,19 @@ public class TrialState
                         Id = v.Id, Email = v.Email, Name = v.Name, AuthProvider = v.AuthProvider, Over18Confirmed = v.Over18Confirmed, SecondsUsed = v.SecondsUsed,
                         CallsMade = v.CallsMade, BuildsMade = v.BuildsMade, Agent = v.Agent, Upgraded = v.Upgraded
                     });
+                }
+                if (_db.Enabled)
+                {
+                    var changed = new List<(string, string?, string)>();
+                    foreach (var r in snap.Visitors)
+                    {
+                        var j = JsonSerializer.Serialize(r);
+                        if (_lastSaved.TryGetValue(r.Id, out var prev) && prev == j) continue;
+                        changed.Add((r.Id, r.Email, j));
+                        _lastSaved[r.Id] = j;
+                    }
+                    _db.SaveState(snap.GlobalSeconds, changed);
+                    return;
                 }
                 Directory.CreateDirectory(Path.GetDirectoryName(_dataFile)!);
                 var tmp = _dataFile + ".tmp";

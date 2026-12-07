@@ -1,0 +1,185 @@
+using Npgsql;
+
+namespace Atlas.Services;
+
+/// <summary>
+/// Optional Postgres persistence (Neon). Enabled only when ConnectionStrings:Atlas is set;
+/// otherwise Enabled is false and the app keeps using its local JSON files / memory.
+/// Every method swallows and logs errors so a database hiccup never takes the site down.
+/// </summary>
+public class Db
+{
+    private readonly NpgsqlDataSource? _ds;
+    public bool Enabled => _ds is not null;
+
+    public Db(IConfiguration cfg)
+    {
+        var raw = cfg.GetConnectionString("Atlas");
+        if (string.IsNullOrWhiteSpace(raw)) return;
+        try
+        {
+            _ds = NpgsqlDataSource.Create(ToNpgsql(raw.Trim()));
+            EnsureSchema();
+            Console.WriteLine("Postgres persistence enabled.");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Postgres unavailable, using local storage: {ex.GetType().Name}");
+            _ds = null;
+        }
+    }
+
+    // Accepts a postgres:// URI (what Neon gives you) or a normal Npgsql connection string.
+    private static string ToNpgsql(string raw)
+    {
+        if (!raw.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) &&
+            !raw.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase)) return raw;
+        var u = new Uri(raw);
+        var ui = u.UserInfo.Split(':', 2);
+        var b = new NpgsqlConnectionStringBuilder
+        {
+            Host = u.Host,
+            Port = u.Port > 0 ? u.Port : 5432,
+            Username = Uri.UnescapeDataString(ui[0]),
+            Password = ui.Length > 1 ? Uri.UnescapeDataString(ui[1]) : "",
+            Database = u.AbsolutePath.TrimStart('/'),
+            SslMode = SslMode.Require,
+            MaxPoolSize = 10,
+            Timeout = 30,
+            CommandTimeout = 30
+        };
+        return b.ConnectionString;
+    }
+
+    private void EnsureSchema()
+    {
+        Exec(@"
+CREATE TABLE IF NOT EXISTS atlas_visitors (id text PRIMARY KEY, email text, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS atlas_meta (key text PRIMARY KEY, num double precision NOT NULL);
+CREATE TABLE IF NOT EXISTS atlas_daily (key text PRIMARY KEY, n integer NOT NULL);
+CREATE TABLE IF NOT EXISTS atlas_callbacks (id text PRIMARY KEY, visitor_id text NOT NULL, created_utc timestamptz NOT NULL, data jsonb NOT NULL);
+CREATE INDEX IF NOT EXISTS atlas_callbacks_visitor ON atlas_callbacks (visitor_id);");
+    }
+
+    private void Exec(string sql)
+    {
+        using var cmd = _ds!.CreateCommand(sql);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>Loads the global seconds counter and every visitor as JSON. Returns null on error.</summary>
+    public (double Global, List<string> Visitors)? LoadState()
+    {
+        if (_ds is null) return null;
+        try
+        {
+            double g = 0;
+            var list = new List<string>();
+            using (var cmd = _ds.CreateCommand("SELECT num FROM atlas_meta WHERE key = 'global_seconds'"))
+            {
+                var o = cmd.ExecuteScalar();
+                if (o is double d) g = d;
+            }
+            using (var cmd = _ds.CreateCommand("SELECT data::text FROM atlas_visitors"))
+            using (var r = cmd.ExecuteReader())
+                while (r.Read()) list.Add(r.GetString(0));
+            return (g, list);
+        }
+        catch (Exception ex) { Console.WriteLine($"DB load failed: {ex.GetType().Name}"); return null; }
+    }
+
+    public void SaveState(double global, IEnumerable<(string Id, string? Email, string Json)> changed)
+    {
+        if (_ds is null) return;
+        try
+        {
+            using var conn = _ds.OpenConnection();
+            using var tx = conn.BeginTransaction();
+            using (var cmd = new NpgsqlCommand("INSERT INTO atlas_meta (key, num) VALUES ('global_seconds', $1) ON CONFLICT (key) DO UPDATE SET num = EXCLUDED.num", conn, tx))
+            {
+                cmd.Parameters.AddWithValue(global);
+                cmd.ExecuteNonQuery();
+            }
+            foreach (var v in changed)
+            {
+                using var cmd = new NpgsqlCommand(
+                    "INSERT INTO atlas_visitors (id, email, data, updated_at) VALUES ($1, $2, $3::jsonb, now()) " +
+                    "ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, data = EXCLUDED.data, updated_at = now()", conn, tx);
+                cmd.Parameters.AddWithValue(v.Id);
+                cmd.Parameters.AddWithValue((object?)v.Email ?? DBNull.Value);
+                cmd.Parameters.AddWithValue(v.Json);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+        catch (Exception ex) { Console.WriteLine($"DB save failed: {ex.GetType().Name}"); }
+    }
+
+    public Dictionary<string, int> LoadDaily(string day)
+    {
+        var d = new Dictionary<string, int>();
+        if (_ds is null) return d;
+        try
+        {
+            using var cmd = _ds.CreateCommand("SELECT key, n FROM atlas_daily WHERE key LIKE $1");
+            cmd.Parameters.AddWithValue(day + "|%");
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) d[r.GetString(0)] = r.GetInt32(1);
+        }
+        catch (Exception ex) { Console.WriteLine($"DB daily load failed: {ex.GetType().Name}"); }
+        return d;
+    }
+
+    public void SaveDaily(string day, IEnumerable<KeyValuePair<string, int>> changed)
+    {
+        if (_ds is null) return;
+        try
+        {
+            using var conn = _ds.OpenConnection();
+            using var tx = conn.BeginTransaction();
+            foreach (var kv in changed)
+            {
+                using var cmd = new NpgsqlCommand("INSERT INTO atlas_daily (key, n) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET n = EXCLUDED.n", conn, tx);
+                cmd.Parameters.AddWithValue(kv.Key);
+                cmd.Parameters.AddWithValue(kv.Value);
+                cmd.ExecuteNonQuery();
+            }
+            using (var del = new NpgsqlCommand("DELETE FROM atlas_daily WHERE key NOT LIKE $1", conn, tx))
+            {
+                del.Parameters.AddWithValue(day + "|%");
+                del.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+        catch (Exception ex) { Console.WriteLine($"DB daily save failed: {ex.GetType().Name}"); }
+    }
+
+    public List<string>? LoadCallbacks()
+    {
+        if (_ds is null) return null;
+        try
+        {
+            var list = new List<string>();
+            using var cmd = _ds.CreateCommand("SELECT data::text FROM atlas_callbacks ORDER BY created_utc");
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) list.Add(r.GetString(0));
+            return list;
+        }
+        catch (Exception ex) { Console.WriteLine($"DB callbacks load failed: {ex.GetType().Name}"); return null; }
+    }
+
+    public void AppendCallback(string id, string visitorId, DateTime createdUtc, string json)
+    {
+        if (_ds is null) return;
+        try
+        {
+            using var cmd = _ds.CreateCommand("INSERT INTO atlas_callbacks (id, visitor_id, created_utc, data) VALUES ($1, $2, $3, $4::jsonb) ON CONFLICT (id) DO NOTHING");
+            cmd.Parameters.AddWithValue(id);
+            cmd.Parameters.AddWithValue(visitorId);
+            cmd.Parameters.AddWithValue(DateTime.SpecifyKind(createdUtc, DateTimeKind.Utc));
+            cmd.Parameters.AddWithValue(json);
+            cmd.ExecuteNonQuery();
+        }
+        catch (Exception ex) { Console.WriteLine($"DB callback save failed: {ex.GetType().Name}"); }
+    }
+}

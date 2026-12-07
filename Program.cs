@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.HttpOverrides;
 
 var builder = WebApplication.CreateBuilder(args);
 
+builder.Services.AddSingleton<Db>();
 builder.Services.AddSingleton<TrialState>();
 builder.Services.AddSingleton<CallbackStore>();
 builder.Services.AddHttpClient<LlmClient>(c => c.Timeout = TimeSpan.FromSeconds(40));
