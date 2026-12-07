@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Atlas — AI phone receptionists for US businesses</title>
+  <meta name="description" content="Atlas is an AI receptionist that answers every call for US businesses — questions, messages, and appointments, 24/7.">
+  <meta property="og:site_name" content="Atlas">
+  <meta property="og:title" content="Atlas — AI phone receptionists for US businesses">
+  <meta property="og:description" content="Atlas is an AI receptionist that answers every call for US businesses — questions, messages, and appointments, 24/7.">
+  <meta property="og:type" content="website">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <a class="logo" href="/">Atlas</a>
+      <nav>
+        <a href="/builder">Builder</a>
+        <a href="/call">Call</a>
+        <a href="/dashboard">Dashboard</a>
+        <a href="/contact-sales">Contact Sales</a>
+      </nav>
+      <div class="header-actions">
+        <a class="btn header-cta" href="/builder">Get started</a>
+        <button type="button" class="btn-google js-google-signin" id="header-google">
+          <span class="g-badge" aria-hidden="true">G</span> Continue with Google
+        </button>
+      </div>
+    </div>
+  </header>
+  <p id="site-notice" class="site-notice" hidden></p>
+
+  <main>
+    <section id="home" class="page">
+      <div class="hero">
+        <p class="eyebrow">AI voice receptionist for US businesses</p>
+        <h1>An AI receptionist that answers every call.</h1>
+        <p>Describe your business, confirm you are 18 or older, and place a 3-minute call in your browser. English only, for now.</p>
+      </div>
+
+      <ol class="flow">
+        <li id="builder" class="flow-step">
+          <div class="step-label"><span class="step-num">1</span> Describe your business and draft your agent</div>
+          <div class="panel">
+            <label>Business name
+              <input id="biz-name" type="text" maxlength="80" placeholder="e.g. Evectus support">
+            </label>
+            <label>What should it do? <span class="optional">(optional)</span>
+              <input id="biz-goal" type="text" maxlength="200" placeholder="answer calls and book appointments">
+            </label>
+            <label>Describe your business and what the receptionist should do
+              <textarea id="desc" rows="4" maxlength="600" placeholder="Describe your business: name, address, hours, services, and what the receptionist should do. The agent will only use what you write here."></textarea>
+            </label>
+            <p id="desc-note" class="small" hidden>AI-suggested from the business name. Review and add real details (hours, address) before drafting.</p>
+            <div class="row">
+              <button class="btn" id="build-btn">Draft my agent</button>
+              <button type="button" class="btn secondary" id="describe-btn">Write description for me</button>
+            </div>
+            <p id="build-msg" class="msg"></p>
+          </div>
+          <div id="agent-out" class="panel" hidden>
+            <p id="draft-note" class="warn" hidden></p>
+            <h2 id="a-name"></h2>
+            <h3>Greeting</h3><p id="a-greeting"></p>
+            <h3>Instructions</h3><p id="a-instructions"></p>
+            <h3>Tools</h3><ul id="a-tools"></ul>
+            <h3>Guardrails <span class="lock">locked</span></h3>
+            <ul id="a-guardrails" class="locked"></ul>
+            <p class="small">These rules are added by the server to every agent and can't be removed.</p>
+            <a class="btn" href="/call">Begin a call</a>
+          </div>
+        </li>
+
+        <li class="flow-step">
+          <div class="step-label"><span class="step-num">2</span> Confirm you are 18 or older and begin a call</div>
+          <div class="step-two">
+            <div id="signup" class="panel">
+              <h2 class="step-h">Free trial</h2>
+              <p class="lede">Three minutes of in-browser calls. No payment required.</p>
+              <p id="signup-status" class="msg ok" hidden></p>
+              <form id="signup-form">
+                <label>Email <input id="email" type="email" required placeholder="you@business.com"></label>
+                <label class="check">
+                  <input id="over18" type="checkbox" required>
+                  I confirm that I am 18 years or older.
+                </label>
+                <p class="small">Atlas is not for anyone under 18.</p>
+                <p class="small legal-line">By continuing you agree to our <a href="/privacy">Privacy Policy</a>. Calls are processed by our speech and AI providers.</p>
+                <button class="btn" type="submit">Start</button>
+                <div class="signup-or"><span>or</span></div>
+                <button type="button" class="btn-google js-google-signin" id="signup-google">
+                  <span class="g-badge" aria-hidden="true">G</span> Continue with Google
+                </button>
+                <p id="google-unavailable" class="small" hidden>Google sign-in unavailable</p>
+                <p id="signup-msg" class="msg"></p>
+              </form>
+            </div>
+            <div id="call" class="panel">
+              <h2 class="step-h">Begin a call</h2>
+              <p class="lede">One click starts the call. Talk naturally; it sends when you pause.</p>
+              <p id="call-gate" class="warn" hidden></p>
+              <p>Time left: <b id="call-left">-</b></p>
+              <div class="row">
+                <button class="btn" id="start-call">Start call</button>
+                <button class="btn secondary" id="talk" disabled>Mute</button>
+                <button class="btn secondary" id="end-call" disabled>End call</button>
+              </div>
+              <p class="small legal-line">By continuing you agree to our <a href="/privacy">Privacy Policy</a>. Calls are processed by our speech and AI providers.</p>
+              <p id="call-status" class="msg"></p>
+              <div id="transcript" class="transcript"></div>
+              <p><button type="button" class="text-link" id="callback-link">Request a callback</button></p>
+              <div id="callback-card" class="callback-card" hidden>
+                <h3 class="step-h">Request a callback</h3>
+                <form id="callback-form">
+                  <label>Name <input id="cb-name" type="text" required maxlength="120" autocomplete="name"></label>
+                  <label>Phone <input id="cb-phone" type="tel" required maxlength="25" autocomplete="tel" placeholder="+1 555-0100"></label>
+                  <label>Email <span class="optional">(optional)</span> <input id="cb-email" type="email" maxlength="200" autocomplete="email" placeholder="you@business.com"></label>
+                  <button class="btn" type="submit" id="cb-submit">Submit</button>
+                  <p id="cb-msg" class="msg"></p>
+                </form>
+                <p id="cb-thanks" class="msg ok" hidden>Thanks, a staff member will call you back.</p>
+              </div>
+              <p class="small">Click Start call and just talk; it sends when you pause. Mute stops listening. Needs microphone permission.</p>
+            </div>
+          </div>
+        </li>
+      </ol>
+
+      <div class="secondary">
+        <h2>In action</h2>
+        <div class="showcase">
+          <div class="showcase-copy">
+            <p class="eyebrow">Customer story</p>
+            <h3 class="showcase-title">Bright Smile Dentist Clinic</h3>
+            <p>A receptionist that answers after hours, handles common questions, and books appointments.</p>
+          </div>
+          <div class="call-preview" aria-hidden="true">
+            <div class="preview-bar"><span class="preview-dot"></span> Call · Bright Smile</div>
+            <div class="preview-line agent"><b>AI assistant:</b> Thank you for calling Bright Smile Dentist Clinic. How can I help you today?</div>
+            <div class="preview-line you"><b>You:</b> I'd like to book a cleaning next Tuesday.</div>
+            <div class="preview-line agent"><b>AI assistant:</b> I can help with that. Morning or afternoon works better for you?</div>
+            <div class="preview-line you"><b>You:</b> Tuesday morning, please.</div>
+            <div class="preview-line agent"><b>AI assistant:</b> You're set for Tuesday morning. We'll send a confirmation to the front desk.</div>
+          </div>
+        </div>
+
+        <h2>Pricing</h2>
+        <div class="cards pricing">
+          <div class="card">
+            <b>Free trial</b>
+            <p class="price">$0</p>
+            <p>3 minutes of calls. Needs an email and 18+ confirmation.</p>
+            <a class="btn" href="/builder">Get started</a>
+          </div>
+          <div class="card featured">
+            <b>Business</b>
+            <p class="price">Custom pricing</p>
+            <p>A plan sized to your call volume, with help getting Atlas on a business number.</p>
+            <a class="btn" href="/contact-sales">Contact Sales</a>
+          </div>
+        </div>
+
+        <p class="trust-line">Every agent includes locked safety guardrails. Atlas is not for anyone under 18. Calls are processed by our speech and AI providers. English, for US businesses.</p>
+
+        <div class="cta-band">
+          <div>
+            <h2>Ready to put Atlas on your business line?</h2>
+            <p>Start with a free 3-minute call, or talk with us about a Business plan.</p>
+          </div>
+          <div class="hero-actions">
+            <a class="btn" href="/builder">Get started</a>
+            <a class="btn secondary" href="/contact-sales">Contact Sales</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="dashboard" class="page">
+      <div class="page-head">
+        <div>
+          <p class="eyebrow">Overview</p>
+          <h1>Dashboard</h1>
+          <p id="d-signed-in" class="signed-in" hidden>
+            Signed in as <span id="d-auth-who"></span>.
+            <a href="/" id="d-signout">Sign out</a>
+          </p>
+        </div>
+        <a class="btn" href="/contact-sales">Contact Sales</a>
+      </div>
+      <div class="cards stats">
+        <div class="card"><b>Trial minutes used</b><p class="big" id="d-used">-</p></div>
+        <div class="card"><b>Trial minutes left</b><p class="big" id="d-left">-</p></div>
+        <div class="card"><b>Calls made</b><p class="big" id="d-calls">-</p></div>
+        <div class="card"><b>Plan</b><p class="big" id="d-plan">Free trial</p></div>
+      </div>
+      <div class="panel">
+        <b>Trial minutes remaining</b>
+        <div class="usage-track" aria-hidden="true"><div id="d-usage-bar" class="usage-fill"></div></div>
+        <p id="d-usage-label" class="small">Your free trial includes 3 minutes of calls.</p>
+      </div>
+      <div class="dash-grid">
+        <div class="panel">
+          <b>Agent</b>
+          <p><span id="d-agent">none yet</span></p>
+          <p class="small">Draft an agent in the <a href="/builder">builder</a>, then place a call.</p>
+        </div>
+        <div class="panel">
+          <b>Recent calls</b>
+          <p class="small">Call history stays in memory for this session only. Restarting the app clears it.</p>
+        </div>
+      </div>
+      <div class="panel">
+        <b>Callback requests</b>
+        <ul id="d-callbacks" class="callback-list"></ul>
+        <p id="d-callbacks-empty" class="small">No callback requests yet.</p>
+      </div>
+    </section>
+
+    <section id="upgrade" class="page">
+      <p class="eyebrow">Business plan</p>
+      <h1>Contact Sales</h1>
+      <p class="lead">Tell us about your business and we will follow up with custom pricing. Nothing is charged here, and this form is not emailed.</p>
+      <form id="contact-form" class="panel form-panel">
+        <label>Name <input id="contact-name" type="text" required maxlength="120" placeholder="Your name"></label>
+        <label>Business <input id="contact-business" type="text" required maxlength="160" placeholder="Business name"></label>
+        <label>Email <input id="contact-email" type="email" required maxlength="200" placeholder="you@business.com"></label>
+        <label>Phone <span class="optional">(optional)</span> <input id="contact-phone" type="tel" maxlength="40" placeholder="(555) 555-0100"></label>
+        <label>Message <textarea id="contact-message" rows="4" required maxlength="1000" placeholder="Call volume, hours, and what you would like the receptionist to do"></textarea></label>
+        <button class="btn" type="submit" id="upgrade-btn">Contact Sales</button>
+        <p id="upgrade-msg" class="msg"></p>
+      </form>
+      <div id="contact-thanks" class="panel thanks" hidden>
+        <h2>Thanks — we received your note.</h2>
+        <p>This is a confirmation only. You can keep using the free trial in the meantime.</p>
+        <a class="btn secondary" href="/dashboard">Back to dashboard</a>
+      </div>
+    </section>
+
+    <section id="privacy" class="page">
+      <p class="eyebrow">Legal</p>
+      <h1>Privacy Policy</h1>
+      <div class="panel privacy-copy">
+        <p>Atlas provides an AI phone receptionist for US businesses. This page explains how we handle information when you use the site and place a call.</p>
+        <h2>Calls and AI processing</h2>
+        <p>When you place a call, the audio is transcribed and the agent’s replies are generated using third-party speech and AI providers: Deepgram (speech-to-text and text-to-speech) and Google Gemini (text). Those providers process the content of the call in order to provide the service. We ask Deepgram not to use this audio to train its models.</p>
+        <h2>What we store</h2>
+        <p>We store, on our servers, the email address you provide, your agent configuration, trial usage, and any callback requests you submit (name, phone, and optional email). We use a cookie to recognize you on this device.</p>
+        <h2>We do not sell your data</h2>
+        <p>We do not sell your personal information or the content of your calls.</p>
+        <h2>Contact</h2>
+        <p>Questions about privacy are welcome through <a href="/contact-sales">Contact Sales</a>.</p>
+        <p class="small">Atlas is not for anyone under 18.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="footer-inner">
+      <div>
+        <a class="logo" href="/">Atlas</a>
+        <p>AI voice receptionists for US businesses. English only.</p>
+      </div>
+      <p class="small">Atlas is not for anyone under 18. <a href="/privacy">Privacy Policy</a></p>
+    </div>
+  </footer>
+  <script src="/app.js"></script>
+</body>
+</html>
