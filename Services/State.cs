@@ -1,0 +1,219 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+
+namespace Atlas.Services;
+
+public record AgentTool(string Name, string Description);
+
+/// <summary>The drafted receptionist. Instructions here do NOT include the guardrails; those are added when used.</summary>
+public class AgentDraft
+{
+    public string Name { get; set; } = "";
+    public string Greeting { get; set; } = "";
+    public string Instructions { get; set; } = "";
+    public List<AgentTool> Tools { get; set; } = new();
+    public bool Offline { get; set; }          // true = example draft, no Gemini key was available
+    public string BusinessDescription { get; set; } = "";
+}
+
+/// <summary>Everything we remember about one visitor (identified by a cookie). Saved to App_Data/atlas-data.json.</summary>
+public class Visitor
+{
+    public string Id { get; init; } = "";
+    public string? Email { get; set; }
+    public string? Name { get; set; }
+    public string? AuthProvider { get; set; }
+    public bool Over18Confirmed { get; set; }
+    public double SecondsUsed { get; set; }      // trial audio used (heard + spoken)
+    public int CallsMade { get; set; }
+    public int BuildsMade { get; set; }
+    public AgentDraft? Agent { get; set; }
+    public bool Upgraded { get; set; }           // mock only
+    public readonly SemaphoreSlim TurnLock = new(1, 1);   // one turn at a time per visitor
+}
+
+public class ActiveCall
+{
+    public string CallId { get; init; } = Guid.NewGuid().ToString("N");
+    public string VisitorId { get; init; } = "";
+    public DateTime LastSeenUtc { get; set; } = DateTime.UtcNow;
+    public List<(string Role, string Text)> History { get; } = new();
+}
+
+/// <summary>Holds visitors, active calls, and the global limits (concurrency + total minutes).</summary>
+public class TrialState
+{
+    private readonly ConcurrentDictionary<string, Visitor> _visitors = new();
+    private readonly ConcurrentDictionary<string, ActiveCall> _calls = new();
+    private readonly object _lock = new();
+    private double _globalSeconds;
+
+    public double CapSeconds { get; }
+    public int MaxConcurrent { get; }
+    public double GlobalGuardSeconds { get; }
+    public int MaxBuilds { get; }
+    public TimeSpan Idle { get; }
+    public int DailyCallsPerUser { get; }     // per visitor cookie AND per client IP, per UTC day
+    public int DailyCallsGlobal { get; }      // all visitors together, per UTC day
+    private readonly Dictionary<string, int> _daily = new();   // "yyyyMMdd|v:<id>" / "|ip:<ip>" / "|all" -> calls today (in memory)
+
+    private readonly string _dataFile;
+    private readonly object _saveLock = new();
+
+    /// <summary>What goes on disk (visitors incl. their agent, plus the global minutes used).</summary>
+    private class Snapshot
+    {
+        public double GlobalSeconds { get; set; }
+        public List<VisitorRecord> Visitors { get; set; } = new();
+    }
+    private class VisitorRecord
+    {
+        public string Id { get; set; } = "";
+        public string? Email { get; set; }
+        public string? Name { get; set; }
+        public string? AuthProvider { get; set; }
+        public bool Over18Confirmed { get; set; }
+        public double SecondsUsed { get; set; }
+        public int CallsMade { get; set; }
+        public int BuildsMade { get; set; }
+        public AgentDraft? Agent { get; set; }
+        public bool Upgraded { get; set; }
+    }
+
+    public TrialState(IConfiguration cfg, IHostEnvironment env)
+    {
+        _dataFile = Path.Combine(env.ContentRootPath, cfg.GetValue("Storage:DataFile", "App_Data/atlas-data.json")!);
+        Load();
+        CapSeconds = Math.Min(cfg.GetValue("Trial:CapSecondsPerVisitor", 180), 180); // free tier hard cap: 3 minutes
+        MaxConcurrent = cfg.GetValue("Trial:MaxConcurrentCalls", 40);
+        GlobalGuardSeconds = cfg.GetValue("Trial:GlobalMinutesGuard", 2500) * 60.0;
+        MaxBuilds = cfg.GetValue("Trial:MaxBuildsPerVisitor", 10);
+        Idle = TimeSpan.FromSeconds(cfg.GetValue("Trial:CallIdleSeconds", 90));
+        DailyCallsPerUser = cfg.GetValue("Trial:DailyCallsPerUser", 3);
+        DailyCallsGlobal = cfg.GetValue("Trial:DailyCallsGlobal", 300);
+    }
+
+    private static string Today => DateTime.UtcNow.ToString("yyyyMMdd");
+
+    /// <summary>Returns a user-facing message if this visitor/IP (or the whole site) hit today's call limit; otherwise null.</summary>
+    public string? CheckDailyLimit(string visitorId, string ip)
+    {
+        lock (_lock)
+        {
+            var d = Today;
+            _daily.TryGetValue($"{d}|v:{visitorId}", out var byVisitor);
+            _daily.TryGetValue($"{d}|ip:{ip}", out var byIp);
+            _daily.TryGetValue($"{d}|all", out var all);
+            if (byVisitor >= DailyCallsPerUser || byIp >= DailyCallsPerUser)
+                return $"You've reached today's limit of {DailyCallsPerUser} test calls. Please try again tomorrow, or contact sales.";
+            if (all >= DailyCallsGlobal)
+                return "Test calls are at capacity for today. Please try again tomorrow.";
+            return null;
+        }
+    }
+
+    public void RecordDailyCall(string visitorId, string ip)
+    {
+        lock (_lock)
+        {
+            var d = Today;
+            foreach (var k in _daily.Keys.Where(k => !k.StartsWith(d)).ToList()) _daily.Remove(k);   // drop old days
+            foreach (var key in new[] { $"{d}|v:{visitorId}", $"{d}|ip:{ip}", $"{d}|all" })
+                _daily[key] = _daily.GetValueOrDefault(key) + 1;
+        }
+    }
+
+    private void Load()
+    {
+        try
+        {
+            if (!File.Exists(_dataFile)) return;
+            var snap = JsonSerializer.Deserialize<Snapshot>(File.ReadAllText(_dataFile));
+            if (snap is null) return;
+            _globalSeconds = snap.GlobalSeconds;
+            foreach (var r in snap.Visitors)
+                _visitors[r.Id] = new Visitor
+                {
+                    Id = r.Id, Email = r.Email, Name = r.Name, AuthProvider = r.AuthProvider, Over18Confirmed = r.Over18Confirmed, SecondsUsed = r.SecondsUsed,
+                    CallsMade = r.CallsMade, BuildsMade = r.BuildsMade, Agent = r.Agent, Upgraded = r.Upgraded
+                };
+            Console.WriteLine($"Loaded {_visitors.Count} visitor(s) from {_dataFile}");
+        }
+        catch (Exception ex) { Console.WriteLine($"Could not load {_dataFile}: {ex.Message}"); }
+    }
+
+    /// <summary>Write everything to disk (temp file, then swap, so a crash never leaves a half-written file).</summary>
+    public void Save()
+    {
+        lock (_saveLock)
+        {
+            try
+            {
+                var snap = new Snapshot { GlobalSeconds = GlobalSeconds };
+                foreach (var v in _visitors.Values)
+                {
+                    if (v.Email is null && v.Agent is null && v.SecondsUsed == 0) continue;   // skip empty visitors
+                    snap.Visitors.Add(new VisitorRecord
+                    {
+                        Id = v.Id, Email = v.Email, Name = v.Name, AuthProvider = v.AuthProvider, Over18Confirmed = v.Over18Confirmed, SecondsUsed = v.SecondsUsed,
+                        CallsMade = v.CallsMade, BuildsMade = v.BuildsMade, Agent = v.Agent, Upgraded = v.Upgraded
+                    });
+                }
+                Directory.CreateDirectory(Path.GetDirectoryName(_dataFile)!);
+                var tmp = _dataFile + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(snap, new JsonSerializerOptions { WriteIndented = true }));
+                File.Move(tmp, _dataFile, overwrite: true);
+            }
+            catch (Exception ex) { Console.WriteLine($"Could not save {_dataFile}: {ex.Message}"); }
+        }
+    }
+
+    public Visitor GetVisitor(string id) => _visitors.GetOrAdd(id, i => new Visitor { Id = i });
+
+    public double GlobalSeconds { get { lock (_lock) return _globalSeconds; } }
+    public bool GlobalGuardHit => GlobalSeconds >= GlobalGuardSeconds;
+
+    public void AddUsage(Visitor v, double seconds)
+    {
+        lock (_lock) { v.SecondsUsed += seconds; _globalSeconds += seconds; }
+        Save();
+    }
+
+    public int ActiveCount { get { Reap(); return _calls.Count; } }
+
+    /// <summary>Try to take a line. Returns null when all lines are busy.</summary>
+    public ActiveCall? TryStartCall(Visitor v)
+    {
+        lock (_lock)
+        {
+            Reap();
+            // one call per visitor: starting a new one ends the old one
+            foreach (var old in _calls.Values.Where(c => c.VisitorId == v.Id).ToList()) _calls.TryRemove(old.CallId, out _);
+            if (_calls.Count >= MaxConcurrent) return null;
+            var call = new ActiveCall { VisitorId = v.Id };
+            _calls[call.CallId] = call;
+            v.CallsMade++;
+            return call;
+        }
+    }
+
+    public ActiveCall? GetCall(string? callId, string visitorId)
+    {
+        if (callId is null || !_calls.TryGetValue(callId, out var c) || c.VisitorId != visitorId) return null;
+        if (DateTime.UtcNow - c.LastSeenUtc > Idle) { _calls.TryRemove(callId, out _); return null; }
+        c.LastSeenUtc = DateTime.UtcNow;
+        return c;
+    }
+
+    public void EndCall(string? callId, string visitorId)
+    {
+        if (callId is not null && _calls.TryGetValue(callId, out var c) && c.VisitorId == visitorId)
+            _calls.TryRemove(callId, out _);
+    }
+
+    private void Reap()
+    {
+        var cutoff = DateTime.UtcNow - Idle;
+        foreach (var c in _calls.Values.Where(c => c.LastSeenUtc < cutoff).ToList()) _calls.TryRemove(c.CallId, out _);
+    }
+}
