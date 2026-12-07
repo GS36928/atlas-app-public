@@ -73,6 +73,58 @@ if (googleAuthConfigured)
 var app = builder.Build();
 
 app.UseForwardedHeaders();
+app.UseExceptionHandler(err => err.Run(async ctx =>
+{
+    var id = "E" + Guid.NewGuid().ToString("N")[..8];
+    var ex = ctx.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerPathFeature>()?.Error;
+    app.Logger.LogError(ex, "Unhandled {ErrorId}", id);
+    if (ctx.Response.HasStarted) return;
+    var isApi = ctx.Request.Path.StartsWithSegments("/api");
+    ctx.Response.StatusCode = 500;
+    if (isApi)
+    {
+        ctx.Response.ContentType = "application/problem+json";
+        await ctx.Response.WriteAsJsonAsync(new
+        {
+            error = "server_error",
+            message = "Something went wrong on our side - please try again",
+            errorId = id
+        });
+    }
+    else
+    {
+        ctx.Response.ContentType = "text/html; charset=utf-8";
+        var file = Path.Combine(app.Environment.WebRootPath, "500.html");
+        if (File.Exists(file)) await ctx.Response.SendFileAsync(file);
+        else await ctx.Response.WriteAsync("<!doctype html><h1>Something went wrong on our side - please try again</h1>");
+    }
+}));
+app.UseStatusCodePages(async ctx =>
+{
+    var http = ctx.HttpContext;
+    var code = http.Response.StatusCode;
+    if (http.Response.HasStarted) return;
+    var isApi = http.Request.Path.StartsWithSegments("/api");
+    if (isApi)
+    {
+        http.Response.ContentType = "application/problem+json";
+        var msg = code == 404
+            ? "We couldn't find that."
+            : "Something went wrong on our side - please try again";
+        await http.Response.WriteAsJsonAsync(new { error = code == 404 ? "not_found" : "server_error", message = msg });
+        return;
+    }
+    if (code is 404 or >= 500)
+    {
+        var name = code == 404 ? "404.html" : "500.html";
+        var file = Path.Combine(app.Environment.WebRootPath, name);
+        if (File.Exists(file))
+        {
+            http.Response.ContentType = "text/html; charset=utf-8";
+            await http.Response.SendFileAsync(file);
+        }
+    }
+});
 app.UseDefaultFiles();   // serves wwwroot/index.html at "/"
 app.UseStaticFiles();
 app.UseAuthentication();
@@ -99,16 +151,13 @@ IResult Error(int status, string code, string message) =>
 
 object UsageInfo(Visitor v, TrialState t, string ip, ActiveCall? call = null)
 {
-    var usedThisCall = call is null ? 0 : call.SecondsUsed;
-    var trialUsed = t.TrialUsed(v, ip);
+    var remaining = t.RemainingSeconds(v, ip);
+    var trialUsed = remaining <= 0;
     return new
     {
-        capSeconds = t.CapSeconds,
-        usedSeconds = Math.Round(usedThisCall, 1),
-        remainingSeconds = Math.Round(Math.Max(0, trialUsed && call is null ? 0 : t.CapSeconds - usedThisCall), 1),
-        callsPerUser = t.CallsPerUser,
-        callsUsed = t.CallsUsed(v, ip),
-        callsRemaining = Math.Max(0, t.CallsPerUser - t.CallsUsed(v, ip)),
+        capSeconds = t.SecondsPerUser,
+        usedSeconds = Math.Round(Math.Max(0, t.SecondsPerUser - remaining), 1),
+        remainingSeconds = Math.Round(remaining, 1),
         trialUsed
     };
 }
@@ -141,7 +190,6 @@ app.MapGet("/api/me", (HttpContext ctx, TrialState t) =>
         over18Confirmed = v.Over18Confirmed,
         usage = UsageInfo(v, t, ip),
         callsMade = v.CallsMade,
-        callsRemaining = Math.Max(0, t.CallsPerUser - t.CallsUsed(v, ip)),
         trialUsed = t.TrialUsed(v, ip),
         upgraded = v.Upgraded,
         agent = v.Agent is null ? null : AgentView(v.Agent)
@@ -199,7 +247,7 @@ app.MapPost("/api/build", async (HttpContext ctx, BuildRequest req, LlmClient ll
         try { draft = await DraftWithLlm(llm, description, ct); }
         catch (ProviderException ex) { return Error(ex.Status, "provider", ex.Message); }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException)
-        { return Error(502, "bad_draft", "The AI's draft was malformed. Please try again."); }
+        { app.Logger.LogWarning(ex, "Draft parse failed"); return Error(502, "bad_draft", "We couldn't draft that agent - please try again."); }
     }
 
     // Server-side, always: the greeting must say it's an AI. Guardrails are appended when the agent is used.
@@ -355,23 +403,26 @@ app.MapPost("/api/call/start", async (HttpContext ctx, LlmClient llm, DeepgramCl
     if (call is null)
         return Error(503, "busy", "All lines are busy right now. Please try again in a minute.");
 
-    t.RecordCall(v, clientIp);
     try
     {
         var greeting = v.Agent.Greeting;
         var audio = await dg.SpeakAsync(greeting, ct);
-        t.AddUsage(v, DeepgramClient.EstimateSpeechSeconds(greeting), call);
+        // Only count the call and talk time after the voice connection actually starts.
+        t.RecordCall(v, clientIp);
+        t.AddUsage(v, clientIp, DeepgramClient.EstimateSpeechSeconds(greeting), call);
         call.History.Add(("assistant", greeting));
+        var usage = UsageInfo(v, t, clientIp, call);
         return Results.Ok(new
         {
             callId = call.CallId, agentName = v.Agent.Name, greeting,
-            audio = Convert.ToBase64String(audio), audioMime = "audio/mpeg", usage = UsageInfo(v, t, clientIp, call)
+            audio = Convert.ToBase64String(audio), audioMime = "audio/mpeg", usage,
+            trialOver = t.TrialUsed(v, clientIp)
         });
     }
     catch (ProviderException ex)
     {
         t.EndCall(call.CallId, v.Id);
-        return Error(ex.Status, "provider", ex.Message);
+        return Error(ex.Status, "provider", DeepgramClient.StartFailedMessage);
     }
 });
 
@@ -381,7 +432,9 @@ app.MapPost("/api/turn", async (HttpContext ctx, string callId, LlmClient llm, D
     var v = GetVisitor(ctx);
     var call = t.GetCall(callId, v.Id);
     if (call is null || v.Agent is null) return Error(410, "call_ended", "This call has ended. Start a new one.");
-    if (call.SecondsUsed >= t.CapSeconds) return Error(402, "trial_over", "This call has reached the 3-minute limit.");
+    var turnIp = ClientIp(ctx);
+    if (t.RemainingSeconds(v, turnIp) <= 0)
+        return Error(402, "trial_used", "You've used your 3 free minutes - buy a plan to keep going");
     if (t.GlobalGuardHit) return Error(503, "paused", "Free trials are paused for now.");
 
     // Read the audio with a hard size limit (~1.5 MB is far more than 30 s of speech).
@@ -400,9 +453,11 @@ app.MapPost("/api/turn", async (HttpContext ctx, string callId, LlmClient llm, D
     {
         // 1) speech -> text
         var (heard, seconds) = await dg.TranscribeAsync(ms.ToArray(), ctx.Request.ContentType ?? "audio/webm", ct);
-        t.AddUsage(v, Math.Min(seconds, 30), call);          // meter by Deepgram's own duration, not the browser's claim
+        t.AddUsage(v, turnIp, Math.Min(seconds, 30), call);          // meter by Deepgram's own duration, not the browser's claim
+        if (t.RemainingSeconds(v, turnIp) <= 0)
+            return Results.Ok(new { heard, reply = "", message = "You've used your 3 free minutes - buy a plan to keep going", usage = UsageInfo(v, t, turnIp, call), trialOver = true });
         if (heard.Length == 0)
-            return Results.Ok(new { heard = "", reply = "", message = "Sorry, I didn't catch that. Try again.", usage = UsageInfo(v, t, ClientIp(ctx), call), trialOver = call.SecondsUsed >= t.CapSeconds });
+            return Results.Ok(new { heard = "", reply = "", message = "Sorry, I didn't catch that. Try again.", usage = UsageInfo(v, t, turnIp, call), trialOver = false });
 
         // 2) text -> reply (agent instructions + guardrails + last few turns)
         var system = $"{v.Agent.Instructions}\n\nBusiness: {v.Agent.BusinessDescription}\n\n{Guardrails.AsPromptBlock()}";
@@ -418,12 +473,12 @@ app.MapPost("/api/turn", async (HttpContext ctx, string callId, LlmClient llm, D
 
         // 3) reply -> speech
         var audio = await dg.SpeakAsync(reply, ct);
-        t.AddUsage(v, DeepgramClient.EstimateSpeechSeconds(reply), call);
+        t.AddUsage(v, turnIp, DeepgramClient.EstimateSpeechSeconds(reply), call);
 
         return Results.Ok(new
         {
             heard, reply, audio = Convert.ToBase64String(audio), audioMime = "audio/mpeg",
-            usage = UsageInfo(v, t, ClientIp(ctx), call), trialOver = call.SecondsUsed >= t.CapSeconds,
+            usage = UsageInfo(v, t, turnIp, call), trialOver = t.TrialUsed(v, turnIp),
             callbackRequested
         });
     }

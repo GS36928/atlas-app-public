@@ -54,10 +54,13 @@ public class TrialState
     public double GlobalGuardSeconds { get; }
     public int MaxBuilds { get; }
     public TimeSpan Idle { get; }
-    public int CallsPerUser { get; }          // lifetime test calls per visitor cookie
-    public int CallsPerIp { get; }            // lifetime test calls per client IP
+    public double SecondsPerUser { get; }     // lifetime talk time per visitor cookie
+    public double SecondsPerIp { get; }       // lifetime talk time per client IP
+    public int CallsPerUser { get; }          // sanity cap (not the trial itself)
+    public int CallsPerIp { get; }
     public int DailyCallsGlobal { get; }      // all visitors together, per UTC day (safety cap)
-    private readonly Dictionary<string, int> _counts = new();  // "life|v:<id>" / "life|ip:<ip>" / "yyyyMMdd|all"
+    private readonly Dictionary<string, int> _counts = new();     // "life|v:<id>" / "life|ip:<ip>" / "yyyyMMdd|all"
+    private readonly Dictionary<string, double> _secs = new();    // "sec|v:<id>" / "sec|ip:<ip>"
 
     private readonly string _dataFile;
     private readonly Db _db;
@@ -89,19 +92,23 @@ public class TrialState
         _db = db;
         _dataFile = Path.Combine(env.ContentRootPath, cfg.GetValue("Storage:DataFile", "App_Data/atlas-data.json")!);
         Load();
-        CapSeconds = Math.Min(cfg.GetValue("Trial:CapSecondsPerVisitor", 180), 180); // free tier hard cap: 3 minutes
+        SecondsPerUser = Math.Min(cfg.GetValue("Trial:SecondsPerUser", cfg.GetValue("Trial:CapSecondsPerVisitor", 180)), 180);
+        SecondsPerIp = Math.Min(cfg.GetValue("Trial:SecondsPerIp", 180), 180);
+        CapSeconds = SecondsPerUser;
         MaxConcurrent = cfg.GetValue("Trial:MaxConcurrentCalls", 40);
         GlobalGuardSeconds = cfg.GetValue("Trial:GlobalMinutesGuard", 2500) * 60.0;
         MaxBuilds = cfg.GetValue("Trial:MaxBuildsPerVisitor", 10);
         Idle = TimeSpan.FromSeconds(cfg.GetValue("Trial:CallIdleSeconds", 90));
-        CallsPerUser = cfg.GetValue("Trial:CallsPerUser", 3);
-        CallsPerIp = cfg.GetValue("Trial:CallsPerIp", 3);
+        CallsPerUser = cfg.GetValue("Trial:CallsPerUser", 10);   // sanity cap, not the trial itself
+        CallsPerIp = cfg.GetValue("Trial:CallsPerIp", 10);
         DailyCallsGlobal = cfg.GetValue("Trial:DailyCallsGlobal", 300);
     }
 
     private static string Today => DateTime.UtcNow.ToString("yyyyMMdd");
     private static string LifeVisitor(string id) => $"life|v:{id}";
     private static string LifeIp(string ip) => $"life|ip:{ip}";
+    private static string SecVisitor(string id) => $"sec|v:{id}";
+    private static string SecIp(string ip) => $"sec|ip:{ip}";
     private static string DayAll() => $"{Today}|all";
 
     public int CallsUsed(Visitor v, string ip)
@@ -114,17 +121,39 @@ public class TrialState
         }
     }
 
-    public bool TrialUsed(Visitor v, string ip) => CallsUsed(v, ip) >= CallsPerUser;
+    public double RemainingSeconds(Visitor v, string ip)
+    {
+        lock (_lock) return RemainingUnlocked(v, ip);
+    }
 
-    /// <summary>Returns a user-facing message if this visitor/IP is out of free calls, or the site hit today's global cap; otherwise null.</summary>
+    public bool TrialUsed(Visitor v, string ip) => RemainingSeconds(v, ip) <= 0;
+
+    private double VisitorSecondsUnlocked(Visitor v) => Math.Max(v.SecondsUsed, _secs.GetValueOrDefault(SecVisitor(v.Id)));
+    private double IpSecondsUnlocked(string ip) => _secs.GetValueOrDefault(SecIp(ip));
+
+    private double RemainingUnlocked(Visitor v, string ip)
+    {
+        var userLeft = SecondsPerUser - VisitorSecondsUnlocked(v);
+        var ipLeft = SecondsPerIp - IpSecondsUnlocked(ip);
+        return Math.Max(0, Math.Min(userLeft, ipLeft));
+    }
+
+    /// <summary>Returns a user-facing message if this visitor/IP is out of free minutes, hit the call sanity cap, or the site hit today's global cap; otherwise null.</summary>
     public string? CheckCallLimit(Visitor v, string ip, out string code)
     {
         lock (_lock)
         {
-            if (TrialUsedUnlocked(v, ip))
+            if (RemainingUnlocked(v, ip) <= 0)
             {
                 code = "trial_used";
-                return $"You've used your {CallsPerUser} free calls - buy a plan to keep going";
+                return "You've used your 3 free minutes - buy a plan to keep going";
+            }
+            var byVisitor = Math.Max(v.CallsMade, _counts.GetValueOrDefault(LifeVisitor(v.Id)));
+            var byIp = _counts.GetValueOrDefault(LifeIp(ip));
+            if (byVisitor >= CallsPerUser || byIp >= CallsPerIp)
+            {
+                code = "trial_used";
+                return "You've used your 3 free minutes - buy a plan to keep going";
             }
             _counts.TryGetValue(DayAll(), out var all);
             if (all >= DailyCallsGlobal)
@@ -135,13 +164,6 @@ public class TrialState
             code = "";
             return null;
         }
-    }
-
-    private bool TrialUsedUnlocked(Visitor v, string ip)
-    {
-        var byVisitor = Math.Max(v.CallsMade, _counts.GetValueOrDefault(LifeVisitor(v.Id)));
-        var byIp = _counts.GetValueOrDefault(LifeIp(ip));
-        return byVisitor >= CallsPerUser || byIp >= CallsPerIp;
     }
 
     public void RecordCall(Visitor v, string ip)
@@ -173,6 +195,7 @@ public class TrialState
                     if (rec is not null) { snap.Visitors.Add(rec); _lastSaved[rec.Id] = j; }
                 }
                 foreach (var kv in _db.LoadCounts()) _counts[kv.Key] = kv.Value;
+                foreach (var kv in _db.LoadSeconds()) _secs[kv.Key] = kv.Value;
             }
             else
             {
@@ -236,15 +259,29 @@ public class TrialState
     public double GlobalSeconds { get { lock (_lock) return _globalSeconds; } }
     public bool GlobalGuardHit => GlobalSeconds >= GlobalGuardSeconds;
 
-    public void AddUsage(Visitor v, double seconds, ActiveCall? call = null)
+    /// <summary>Meters talk time, clamped to remaining trial seconds so a call cannot exceed the allowance. Returns seconds actually charged (0 if none left or nothing to charge).</summary>
+    public double AddUsage(Visitor v, string ip, double seconds, ActiveCall? call = null)
     {
+        double charged;
+        Dictionary<string, double>? persist = null;
         lock (_lock)
         {
-            v.SecondsUsed += seconds;
-            _globalSeconds += seconds;
-            if (call is not null) call.SecondsUsed += seconds;
+            charged = Math.Min(Math.Max(0, seconds), RemainingUnlocked(v, ip));
+            if (charged <= 0) return 0;
+            v.SecondsUsed += charged;
+            _globalSeconds += charged;
+            if (call is not null) call.SecondsUsed += charged;
+            _secs[SecVisitor(v.Id)] = VisitorSecondsUnlocked(v);
+            _secs[SecIp(ip)] = IpSecondsUnlocked(ip) + charged;
+            persist = new Dictionary<string, double>
+            {
+                [SecVisitor(v.Id)] = _secs[SecVisitor(v.Id)],
+                [SecIp(ip)] = _secs[SecIp(ip)]
+            };
         }
+        if (_db.Enabled && persist is not null) _db.SaveSeconds(persist);
         Save();
+        return charged;
     }
 
     public int ActiveCount { get { Reap(); return _calls.Count; } }

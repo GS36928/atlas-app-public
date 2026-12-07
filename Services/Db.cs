@@ -1,5 +1,6 @@
 using System.Xml.Linq;
 using Microsoft.AspNetCore.DataProtection.Repositories;
+using System.Net.Sockets;
 using Npgsql;
 
 namespace Atlas.Services;
@@ -14,6 +15,39 @@ public class Db
     private readonly NpgsqlDataSource? _ds;
     public bool Enabled => _ds is not null;
 
+    private static bool IsTransient(Exception ex)
+    {
+        for (var e = ex; e is not null; e = e.InnerException)
+        {
+            if (e is NpgsqlException npg && npg.IsTransient) return true;
+            if (e is TimeoutException or SocketException or IOException or HttpRequestException) return true;
+        }
+        return false;
+    }
+
+    private void Retry(string name, Action act)
+    {
+        for (var i = 0; i < 3; i++)
+        {
+            try { act(); return; }
+            catch (Exception ex) when (IsTransient(ex) && i < 2) { Thread.Sleep(200 * (i + 1)); }
+            catch (Exception ex) { Console.WriteLine($"DB {name} failed: {ex.GetType().Name}"); return; }
+        }
+    }
+
+    private T? Retry<T>(string name, Func<T> act, T? fallback)
+    {
+        Exception? last = null;
+        for (var i = 0; i < 3; i++)
+        {
+            try { return act(); }
+            catch (Exception ex) when (IsTransient(ex) && i < 2) { last = ex; Thread.Sleep(200 * (i + 1)); }
+            catch (Exception ex) { Console.WriteLine($"DB {name} failed: {ex.GetType().Name}"); return fallback; }
+        }
+        Console.WriteLine($"DB {name} failed: {last?.GetType().Name}");
+        return fallback;
+    }
+
     public Db(IConfiguration cfg)
     {
         var raw = cfg.GetConnectionString("Atlas");
@@ -21,7 +55,7 @@ public class Db
         try
         {
             _ds = NpgsqlDataSource.Create(ToNpgsql(raw.Trim()));
-            EnsureSchema();
+            Retry("schema", EnsureSchema);
             Console.WriteLine("Postgres persistence enabled.");
         }
         catch (Exception ex)
@@ -61,7 +95,8 @@ CREATE TABLE IF NOT EXISTS atlas_meta (key text PRIMARY KEY, num double precisio
 CREATE TABLE IF NOT EXISTS atlas_daily (key text PRIMARY KEY, n integer NOT NULL);
 CREATE TABLE IF NOT EXISTS atlas_callbacks (id text PRIMARY KEY, visitor_id text NOT NULL, created_utc timestamptz NOT NULL, data jsonb NOT NULL);
 CREATE INDEX IF NOT EXISTS atlas_callbacks_visitor ON atlas_callbacks (visitor_id);
-CREATE TABLE IF NOT EXISTS atlas_dp_keys (id text PRIMARY KEY, xml text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());");
+CREATE TABLE IF NOT EXISTS atlas_dp_keys (id text PRIMARY KEY, xml text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS atlas_seconds (key text PRIMARY KEY, secs double precision NOT NULL);");
     }
 
     private void Exec(string sql)
@@ -186,6 +221,39 @@ CREATE TABLE IF NOT EXISTS atlas_dp_keys (id text PRIMARY KEY, xml text NOT NULL
             cmd.ExecuteNonQuery();
         }
         catch (Exception ex) { Console.WriteLine($"DB dataprotection save failed: {ex.GetType().Name}"); }
+    }
+
+
+    public Dictionary<string, double> LoadSeconds()
+    {
+        var d = new Dictionary<string, double>();
+        if (_ds is null) return d;
+        return Retry("seconds load", () =>
+        {
+            var map = new Dictionary<string, double>();
+            using var cmd = _ds!.CreateCommand("SELECT key, secs FROM atlas_seconds");
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) map[r.GetString(0)] = r.GetDouble(1);
+            return map;
+        }, d) ?? d;
+    }
+
+    public void SaveSeconds(IEnumerable<KeyValuePair<string, double>> changed)
+    {
+        if (_ds is null) return;
+        Retry("seconds save", () =>
+        {
+            using var conn = _ds!.OpenConnection();
+            using var tx = conn.BeginTransaction();
+            foreach (var kv in changed)
+            {
+                using var cmd = new NpgsqlCommand("INSERT INTO atlas_seconds (key, secs) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET secs = EXCLUDED.secs", conn, tx);
+                cmd.Parameters.AddWithValue(kv.Key);
+                cmd.Parameters.AddWithValue(kv.Value);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        });
     }
 
     public List<string>? LoadCallbacks()
